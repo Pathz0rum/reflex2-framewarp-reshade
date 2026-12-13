@@ -11,6 +11,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $PSHOME 'Modules/Microsoft.PowerShell.Security/Microsoft.PowerShell.Security.psd1')
 if (!$BuildDirectory) { $BuildDirectory = Join-Path $PSScriptRoot '../build/vulkan/Release' }
 if (!$RuntimeDirectory) { $RuntimeDirectory = Join-Path $PSScriptRoot '../build/vulkan/indiana-jones' }
 $GameDirectory = (Resolve-Path -LiteralPath $GameDirectory).Path
