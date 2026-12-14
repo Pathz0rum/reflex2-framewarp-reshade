@@ -147,16 +147,24 @@ $gameArguments = @('+r_allowBlackListedLayers', '1')
 if ($FrameGenerationMode -ge 0) {
     $gameArguments += @('+r_streamlineDLSSGMode', [string]$FrameGenerationMode)
 }
+function Set-LaunchEnvironmentValue([string]$Name, $Value) {
+    if ($null -eq $Value) {
+        # A null PowerShell argument can become an empty string, which leaves the flag present in newer .NET versions.
+        [Environment]::SetEnvironmentVariable($Name, [NullString]::Value, 'Process')
+    } else {
+        [Environment]::SetEnvironmentVariable($Name, $Value, 'Process')
+    }
+}
 try {
     foreach ($name in $launchEnvironment.Keys) {
         $previousEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
-        [Environment]::SetEnvironmentVariable($name, $launchEnvironment[$name], 'Process')
+        Set-LaunchEnvironmentValue $name $launchEnvironment[$name]
     }
     Start-Process -FilePath $gameExe -ArgumentList $gameArguments -WorkingDirectory $GameDirectory -WindowStyle Normal -PassThru `
         -RedirectStandardOutput (Join-Path $RuntimeDirectory 'game.stdout.log') `
         -RedirectStandardError (Join-Path $RuntimeDirectory 'game.stderr.log')
 } finally {
     foreach ($name in $previousEnvironment.Keys) {
-        [Environment]::SetEnvironmentVariable($name, $previousEnvironment[$name], 'Process')
+        Set-LaunchEnvironmentValue $name $previousEnvironment[$name]
     }
 }

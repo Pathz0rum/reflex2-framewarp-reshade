@@ -1,3 +1,5 @@
+#define ImTextureID ImU64
+#include <imgui.h>
 #include <reshade.hpp>
 #include <sl.h>
 #include <atomic>
@@ -34,7 +36,10 @@ latewarp_worker::Exchange* mouseExchange{};
 uint32_t inspectOrdinal{};
 std::unique_ptr<game_worker::Capture> workerCapture;
 VkDevice workerDevice{};
-bool running{}, previouslyPressed{}; wchar_t trigger[MAX_PATH]{};
+std::atomic_bool running{};
+bool previouslyPressed{};
+wchar_t trigger[MAX_PATH]{};
+game_worker::PresentFeedback presentFeedback;
 struct PresentContext {
     VkQueue queue{};
     VkSwapchainKHR swapchain{};
@@ -54,6 +59,59 @@ SetPresentObserver setPresentObserver{};
 
 void log(const char* message) {
     reshade::log::message(reshade::log::level::info, message);
+}
+
+void setRunning(bool enabled) {
+    if (running.exchange(enabled)!=enabled)
+        log(enabled ? "[Vulkan Frame Warp] enabled" : "[Vulkan Frame Warp] disabled");
+}
+
+FrameWarpReflexInfo gameReflexInfo(reshade::api::device* device) {
+    static const auto getInfo=[] {
+        const auto bridge=GetModuleHandleW(L"FrameWarpDeviceBridge.dll");
+        return bridge ? reinterpret_cast<GetFrameWarpReflexInfo>(GetProcAddress(bridge,"FrameWarpGetReflexInfo")) : nullptr;
+    }();
+    FrameWarpReflexInfo info{};
+    if (getInfo && device->get_api()==reshade::api::device_api::vulkan)
+        getInfo(reinterpret_cast<VkDevice>(device->get_native()),&info);
+    return info;
+}
+
+void drawSettings(reshade::api::effect_runtime* runtime) {
+    bool enabled=running.load(std::memory_order_relaxed);
+    if (ImGui::Checkbox("Enable Frame Warp", &enabled)) setRunning(enabled);
+    ImGui::SameLine();
+    ImGui::TextDisabled("F10");
+
+    const char* status="Waiting for DLSS Frame Generation inputs";
+    switch (backendStatus.load(std::memory_order_acquire)) {
+    case BackendStatus::idle: break;
+    case BackendStatus::initializing: status="Starting NVIDIA Latewarp"; break;
+    case BackendStatus::ready: status="Ready"; break;
+    case BackendStatus::failed: status="NVIDIA Latewarp could not start"; break;
+    }
+    if (presentFeedback.failed.load(std::memory_order_relaxed)) status="Warp paused after a worker error";
+    if (!enabled) status="Disabled";
+    ImGui::Text("Status: %s", status);
+
+    const auto warped=presentFeedback.warped.load(std::memory_order_relaxed);
+    const auto generated=presentFeedback.generated.load(std::memory_order_relaxed);
+    const auto skipped=presentFeedback.busy.load(std::memory_order_relaxed);
+    ImGui::Text("Warped presents: %llu (%llu generated)", static_cast<unsigned long long>(warped),
+        static_cast<unsigned long long>(generated));
+    ImGui::Text("Original image used when busy: %llu", static_cast<unsigned long long>(skipped));
+    const auto multiplier=presentFeedback.lastBatchSize.load(std::memory_order_relaxed);
+    if (multiplier>1) ImGui::Text("Last measured DLSS multiplier: %ux", multiplier);
+
+    const auto lastWarp=presentFeedback.lastWarpMs.load(std::memory_order_relaxed);
+    if (lastWarp) ImGui::Text("Last warped present: %.1f s ago", double(GetTickCount64()-lastWarp)/1000.0);
+    const auto reflex=gameReflexInfo(runtime->get_device());
+    if (reflex.modeObserved)
+        ImGui::Text("Game Reflex: %s", reflex.enabled ? (reflex.boost ? "On + Boost" : "On") : "Off");
+    else
+        ImGui::TextDisabled("Game Reflex: controlled by the game");
+    ImGui::TextWrapped("Close ReShade, turn the camera in gameplay, then reopen this panel. "
+        "Frame Warp pauses while ReShade is open.");
 }
 
 bool onOverlay(reshade::api::effect_runtime*,bool open,reshade::api::input_source) {
@@ -101,6 +159,7 @@ void stopWorker() {
         mouseAim.validShared=false;
     }
     workerCapture.reset();
+    presentFeedback.failed.store(false,std::memory_order_relaxed);
     workerDevice=nullptr;
     batch={};
     backendStatus.store(BackendStatus::idle,std::memory_order_release);
@@ -303,7 +362,7 @@ VkResult nativePresent(VkQueue queue, VkDevice device, uint32_t family,
             current=batch.current;
         return workerCapture->present(queue,info,next,reinterpret_cast<VkImage>(frame.image.handle),
             frame.extent,current,inputs.color,inputs.depth,inputs.ui,batch.ordinal,batch.size,
-            batch.ordinal ? batch.frameId : frameId,aim.yaw,aim.pitch);
+            batch.ordinal ? batch.frameId : frameId,aim.yaw,aim.pitch,presentFeedback);
     }
 }
 
@@ -338,8 +397,7 @@ void onPresent(reshade::api::command_queue* queue, reshade::api::swapchain* chai
         GetWindowThreadProcessId(GetForegroundWindow(),&foreground);
         const bool pressed = foreground==GetCurrentProcessId() && (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
         if (pressed && !previouslyPressed) {
-            running = !running;
-            log(running ? "[Vulkan Frame Warp] enabled" : "[Vulkan Frame Warp] disabled");
+            setRunning(!running.load(std::memory_order_relaxed));
         }
         previouslyPressed = pressed;
         if (!overlayOpen.load(std::memory_order_relaxed)
@@ -375,6 +433,16 @@ void onPresent(reshade::api::command_queue* queue, reshade::api::swapchain* chai
             chain->get_current_back_buffer_index(), (unsigned long long)chain->get_current_back_buffer().handle,
             constantCalls.load(), tagCalls.load());
         log(line);
+        if (count%300==0) {
+            const auto reflex=gameReflexInfo(queue->get_device());
+            if (reflex.modeObserved || reflex.sleeps) {
+                snprintf(line,sizeof line,"[Vulkan Frame Warp] game Reflex mode=%s driver sleeps=%llu warped presents=%llu",
+                    reflex.modeObserved ? (reflex.enabled ? (reflex.boost ? "on+boost" : "on") : "off") : "unobserved",
+                    static_cast<unsigned long long>(reflex.sleeps),
+                    static_cast<unsigned long long>(presentFeedback.warped.load(std::memory_order_relaxed)));
+                log(line);
+            }
+        }
     }
 }
 }
@@ -397,6 +465,7 @@ BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
         reshade::register_event<reshade::addon_event::destroy_device>(onDestroyDevice);
         reshade::register_event<reshade::addon_event::destroy_swapchain>(onDestroyChain);
         reshade::register_event<reshade::addon_event::present>(onPresent);
+        reshade::register_overlay(nullptr,drawSettings);
     } else if (reason == DLL_PROCESS_DETACH && !reserved) {
         reshade::unregister_addon(module);
     }

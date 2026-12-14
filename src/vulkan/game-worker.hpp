@@ -5,6 +5,7 @@
 #include "native-device.hpp"
 #include "game-worker-shader.hpp"
 #include <memory>
+#include <atomic>
 #include <DirectXMath.h>
 #include <unordered_map>
 
@@ -16,6 +17,13 @@ using external_image::check;
 inline void log(const char* message) {
     reshade::log::message(reshade::log::level::info,message);
 }
+
+struct PresentFeedback {
+    std::atomic_uint64_t warped{},generated{},busy{};
+    std::atomic_uint64_t lastWarpMs{};
+    std::atomic_uint lastBatchSize{};
+    std::atomic_bool failed{};
+};
 
 inline std::wstring environmentPath(const wchar_t* key) {
     wchar_t value[2048]{};
@@ -307,12 +315,13 @@ public:
 
     VkResult present(VkQueue current,const VkPresentInfoKHR* presentInfo,PFN_vkQueuePresentKHR next,VkImage back,
         VkExtent2D size,const sl::Constants& camera,const sl::Resource& scene,const sl::Resource& depth,const sl::Resource& ui,
-        uint32_t ordinal,uint32_t batchSize,uint32_t frameId,float yaw,float pitch) {
+        uint32_t ordinal,uint32_t batchSize,uint32_t frameId,float yaw,float pitch,PresentFeedback& feedback) {
         if (disabled || (inspectPixels && submittedCapture) || current!=queue
             || size.width!=extent.width || size.height!=extent.height
             || depth.width!=depthExtent.width || depth.height!=depthExtent.height) return next(current,presentInfo);
         if (submittedOutput && vkGetFenceStatus(device,reusable)!=VK_SUCCESS) {
             ++skipped;
+            ++feedback.busy;
             return next(current,presentInfo);
         }
         readGpuTiming();
@@ -331,6 +340,7 @@ public:
             setCamera(camera,yaw,pitch);
         } catch (const std::exception& error) {
             disabled=true;
+            feedback.failed=true;
             log(error.what());
             return next(current,presentInfo);
         }
@@ -350,6 +360,7 @@ public:
         VkPresentInfoKHR replacement=*presentInfo;
         replacement.waitSemaphoreCount=1;
         replacement.pWaitSemaphores=&captured;
+        bool useWarpedOutput=false;
         try {
             LARGE_INTEGER before{},after{},frequency{};
             QueryPerformanceFrequency(&frequency);
@@ -369,6 +380,7 @@ public:
                 if (finalSubmit!=VK_SUCCESS) return finalSubmit;
                 submittedOutput=true;
                 replacement.pWaitSemaphores=&finished;
+                useWarpedOutput=true;
                 handoffMilliseconds+=double(after.QuadPart-before.QuadPart)*1000.0/double(frequency.QuadPart);
                 if (++completed<=4 || completed%120==0) {
                     char line[380];
@@ -385,13 +397,22 @@ public:
                 }
             } else {
                 disabled=true;
+                feedback.failed=true;
                 log(worker->exchange->error[0] ? worker->exchange->error : "[Vulkan Frame Warp] worker missed the diagnostic deadline");
             }
         } catch (const std::exception& error) {
             disabled=true;
+            feedback.failed=true;
             log(error.what());
         }
-        return next(current,&replacement);
+        const auto result=next(current,&replacement);
+        if (useWarpedOutput && (result==VK_SUCCESS || result==VK_SUBOPTIMAL_KHR)) {
+            ++feedback.warped;
+            if (ordinal && ordinal<batchSize) ++feedback.generated;
+            if (batchSize) feedback.lastBatchSize.store(batchSize,std::memory_order_relaxed);
+            feedback.lastWarpMs.store(GetTickCount64(),std::memory_order_relaxed);
+        }
+        return result;
     }
 
     ~Capture() {

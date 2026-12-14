@@ -27,3 +27,14 @@ Get-Source 'reshade' 'https://github.com/crosire/reshade.git' 'v6.8.0' 'include/
 Get-Source 'streamline-vulkan' 'https://github.com/NVIDIA-RTX/Streamline.git' 'v2.7.32' 'include/sl.h' 'include'
 Get-Source 'ngx-vulkan' 'https://github.com/NVIDIA-RTX/Streamline.git' 'v2.12.0' 'external/ngx-sdk/include/nvsdk_ngx_vk.h' 'external/ngx-sdk/include'
 Get-Source 'minhook' 'https://github.com/TsudaKageyu/minhook.git' 'v1.3.4' 'include/MinHook.h' ''
+
+$imgui = Join-Path $Destination 'imgui'
+if (!(Test-Path -LiteralPath (Join-Path $imgui 'imgui.h'))) {
+    & git init --quiet $imgui
+    if ($LASTEXITCODE) { throw 'Could not initialize the ImGui checkout.' }
+    # ReShade 6.8.0 uses this exact docking build of Dear ImGui.
+    & git -C $imgui fetch --quiet --depth 1 https://github.com/ocornut/imgui.git 3912b3d9a9c1b3f17431aebafd86d2f40ee6e59c
+    if ($LASTEXITCODE) { throw 'Could not fetch the ReShade-compatible ImGui headers.' }
+    & git -C $imgui -c advice.detachedHead=false checkout --quiet FETCH_HEAD
+    if ($LASTEXITCODE) { throw 'Could not check out the ReShade-compatible ImGui headers.' }
+}

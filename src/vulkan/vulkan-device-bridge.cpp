@@ -9,7 +9,13 @@
 namespace {
 struct InstanceInfo { VkInstance instance; PFN_vkGetInstanceProcAddr next; };
 struct QueueInfo { VkDevice device; uint32_t family; };
-struct DeviceInfo { FrameWarpDeviceInfo binding; PFN_vkQueuePresentKHR present; };
+struct DeviceInfo {
+    FrameWarpDeviceInfo binding;
+    PFN_vkQueuePresentKHR present;
+    PFN_vkSetLatencySleepModeNV setLatencySleepMode{};
+    PFN_vkLatencySleepNV latencySleep{};
+    FrameWarpReflexInfo reflex;
+};
 std::mutex guard;
 std::unordered_map<void*,InstanceInfo> instances;
 std::unordered_map<VkDevice,DeviceInfo> devices;
@@ -95,9 +101,12 @@ VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical, const VkD
     adjusted.ppEnabledExtensionNames=extensions.data();
     const auto result = function(physical,&adjusted,alloc,device);
     if (result == VK_SUCCESS) {
-        const auto present = reinterpret_cast<PFN_vkQueuePresentKHR>(binding.deviceProc(*device,"vkQueuePresentKHR"));
+        const DeviceInfo dispatch{binding,
+            reinterpret_cast<PFN_vkQueuePresentKHR>(binding.deviceProc(*device,"vkQueuePresentKHR")),
+            reinterpret_cast<PFN_vkSetLatencySleepModeNV>(binding.deviceProc(*device,"vkSetLatencySleepModeNV")),
+            reinterpret_cast<PFN_vkLatencySleepNV>(binding.deviceProc(*device,"vkLatencySleepNV"))};
         std::lock_guard lock(guard);
-        devices.emplace(*device,DeviceInfo{binding,present});
+        devices.emplace(*device,dispatch);
     }
     return result;
 }
@@ -157,6 +166,45 @@ VKAPI_ATTR VkResult VKAPI_CALL queuePresent(VkQueue queue, const VkPresentInfoKH
     return callback ? callback(queue,binding.device,binding.family,info,present) : present(queue,info);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL setLatencySleepMode(VkDevice device,VkSwapchainKHR swapchain,const VkLatencySleepModeInfoNV* info) {
+    PFN_vkSetLatencySleepModeNV next{};
+    {
+        std::lock_guard lock(guard);
+        const auto item=devices.find(device);
+        if (item!=devices.end()) next=item->second.setLatencySleepMode;
+    }
+    if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    const auto result=next(device,swapchain,info);
+    if (result==VK_SUCCESS) {
+        std::lock_guard lock(guard);
+        const auto item=devices.find(device);
+        if (item!=devices.end()) {
+            auto& reflex=item->second.reflex;
+            reflex.modeObserved=true;
+            reflex.enabled=info && info->lowLatencyMode;
+            reflex.boost=info && info->lowLatencyBoost;
+        }
+    }
+    return result;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL latencySleep(VkDevice device,VkSwapchainKHR swapchain,const VkLatencySleepInfoNV* info) {
+    PFN_vkLatencySleepNV next{};
+    {
+        std::lock_guard lock(guard);
+        const auto item=devices.find(device);
+        if (item!=devices.end()) next=item->second.latencySleep;
+    }
+    if (!next) return VK_ERROR_EXTENSION_NOT_PRESENT;
+    const auto result=next(device,swapchain,info);
+    if (result==VK_SUCCESS) {
+        std::lock_guard lock(guard);
+        const auto item=devices.find(device);
+        if (item!=devices.end()) ++item->second.reflex.sleeps;
+    }
+    return result;
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL instanceProc(VkInstance instance,const char* name) {
     if (!strcmp(name,"vkGetInstanceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(&instanceProc);
     if (!strcmp(name,"vkGetDeviceProcAddr")) return reinterpret_cast<PFN_vkVoidFunction>(&deviceProc);
@@ -174,7 +222,12 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL instanceProc(VkInstance instance,const 
         const auto item = instances.find(key(instance));
         if (item != instances.end()) next = item->second.next;
     }
-    return next ? next(instance,name) : nullptr;
+    const auto downstream=next ? next(instance,name) : nullptr;
+    if (downstream && !strcmp(name,"vkSetLatencySleepModeNV"))
+        return reinterpret_cast<PFN_vkVoidFunction>(&setLatencySleepMode);
+    if (downstream && !strcmp(name,"vkLatencySleepNV"))
+        return reinterpret_cast<PFN_vkVoidFunction>(&latencySleep);
+    return downstream;
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL deviceProc(VkDevice device,const char* name) {
@@ -187,7 +240,13 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL deviceProc(VkDevice device,const char* 
     {
         std::lock_guard lock(guard);
         const auto item = devices.find(device);
-        if (item != devices.end()) next = item->second.binding.deviceProc;
+        if (item != devices.end()) {
+            if (!strcmp(name,"vkSetLatencySleepModeNV"))
+                return item->second.setLatencySleepMode ? reinterpret_cast<PFN_vkVoidFunction>(&setLatencySleepMode) : nullptr;
+            if (!strcmp(name,"vkLatencySleepNV"))
+                return item->second.latencySleep ? reinterpret_cast<PFN_vkVoidFunction>(&latencySleep) : nullptr;
+            next = item->second.binding.deviceProc;
+        }
     }
     return next ? next(device,name) : nullptr;
 }
@@ -212,4 +271,12 @@ extern "C" __declspec(dllexport) bool FrameWarpGetDeviceInfo(VkDevice device,Fra
 extern "C" __declspec(dllexport) void FrameWarpSetPresentObserver(PresentObserver callback) {
     std::lock_guard lock(guard);
     presentObserver = callback;
+}
+
+extern "C" __declspec(dllexport) bool FrameWarpGetReflexInfo(VkDevice device,FrameWarpReflexInfo* out) {
+    std::lock_guard lock(guard);
+    const auto item=devices.find(device);
+    if (!out || item==devices.end()) return false;
+    *out=item->second.reflex;
+    return true;
 }
